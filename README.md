@@ -19,9 +19,10 @@ LocalVault 是一套专为 Windows 打造的本地加密保险箱，既提供高
   - 可在锁屏页或侧边栏随时点击「选择/切换保存文件夹」（或配置环境变量 `LOCAL_VAULT_DATA_DIR`）指向网盘同步目录或 U 盘；
   - 换新电脑拉取代码后，选中原有文件夹并输入主密码解锁，系统自动用新机 Windows DPAPI 重建全部已勾选的 Agent 授权。
 - **人机双层物理隔离 + 零明文红线**：
-  - **Layer 1 主库（`.kdbx`）**：主密码保护，15 分钟无操作自动锁定清除内存句柄，AI 永远无权触碰；
-  - **Layer 2 Agent 授权层（Windows DPAPI）**：仅勾选 **『允许 Agent 调用』** 的条目会加密同步至本机 DPAPI 层（突破凭据管理器大小限制），主库锁定后后台 Agent 仍可正常调用；取消勾选立即随机覆写销毁；
-  - **零明文注入**：子进程固定 `shell=False` 列表传参，临时网络配置文件在 `finally` 中随机覆写+重试销毁（防 Defender 占锁），`stdout`/`stderr` 自动打码脱敏。
+  - **Layer 1 主库（`.kdbx`）**：主密码保护（新建库最低 10 位口令），后台定时器 15 分钟无操作主动锁屏清空内存引用并关闭所有前端明文弹窗，AI 永远无权触碰；跨进程文件锁 + 磁盘指纹校验确保桌面窗口与插件侧边栏并发安全、不覆盖已撤销授权；
+  - **Layer 2 Agent 授权层（Windows DPAPI）**：仅勾选 **『允许 Agent 调用』** 的条目会加密同步至本机 DPAPI 层（突破凭据管理器大小限制），主库锁定后后台 Agent 仍可正常调用；取消勾选立即随机覆写销毁；禁止不同条目撞名覆盖，公开元数据自动剥离 URL 中的账密与查询参数；
+  - **零明文注入**：子进程固定 `shell=False` 列表传参并采用最小化系统环境变量（不透传无关本机变量），支持按条目可选限制受信程序白名单（`allowed_commands`）；临时网络配置文件写入仅当前用户可访问目录并在 `finally` 中随机覆写+重试销毁（启动自动清扫异常残留、清理失败显式报警），`stdout`/`stderr` 自动脱敏原文/Base64/URL 编码并限制返回体积。
+  - **外部客户端彻底隔离（`--agent-only`）**：通过 `secret-run adapters` 生成给 Codex / Claude Code / Cursor 等外部客户端的 MCP 配置默认携带 `--agent-only`，服务端层面直接关闭全部管理面板工具与 UI 资源，仅暴露 3 个只读与注入工具。
 
 ---
 
@@ -78,7 +79,15 @@ LocalVault 是一套专为 Windows 打造的本地加密保险箱，既提供高
 | `vault_check_grant` | 检查单个 `grant_id` 是否已授权且加密载荷完好 | `grant_id`（必填） |
 | `vault_run_with_secrets` | 以 `shell=False` 安全注入运行本机命令，输出自动脱敏 | `command`、`args`、`secret_ids`、`file_ids`、`cwd`、`timeout_sec` |
 
-> 说明：管理类 `app_vault_*` 工具均设置了 `visibility: ["app"]`，仅供侧边栏 UI 内部调用，AI 模型不可见、不可调用。
+> 说明：Antigravity 插件模式下，管理类 `app_vault_*` 工具设置了 `visibility: ["app"]`，由支持 MCP Apps 的宿主隔离、不暴露给大模型；面向 Codex / Claude Code / Cursor 等外部客户端时，请使用 `--agent-only` 启动参数（`secret-run adapters` 已默认开启），由服务端硬拦截并仅暴露 `vault_list_grants` / `vault_check_grant` / `vault_run_with_secrets` 三个工具。
+
+### 3. 安全模型与边界说明（请知悉）
+
+- **本项目的安全目标**：防止正常运行的 AI Agent 在日常开发/运维中将明文密码、API Key 或网络配置文件读入聊天上下文、发送给云端大模型，或误落盘到 `.env` / Git 仓库。
+- **已知边界**：
+  - `vault_run_with_secrets` 的脱敏机制防的是意外回显；如果授权未配置 `allowed_commands` 白名单且调用方本身是恶意/失控进程，理论上仍可通过子进程自行外传或变换编码导出已注入的凭据——高敏凭据请配合 `allowed_commands` 限制可调用程序，且仅向受信任的 Agent 勾选授权；
+  - Python 进程锁屏释放 `PyKeePass` 对象并触发 GC 无法像 C/Rust 底层 `SecureZeroMemory` 那样保证物理内存页立即覆写归零；同理，临时配置文件随机覆写删除在 SSD 磨损均衡下属于尽力清理。
+- **开源协议**：本项目采用 [MIT License](LICENSE)。
 
 ### 2. 安全注入示例
 

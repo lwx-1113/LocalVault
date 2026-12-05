@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import secrets
@@ -15,10 +16,42 @@ import webbrowser
 from pathlib import Path
 
 from .config import VaultPaths, atomic_write_text, build_paths, ensure_dirs, load_config
+from .dpapi import dpapi_decrypt, dpapi_encrypt
 
 
 def _session_file(paths: VaultPaths) -> Path:
     return paths.runtime_dir / "session.json"
+
+
+def _encode_session_token(token: str) -> dict[str, str]:
+    if sys.platform == "win32":
+        try:
+            cipher = dpapi_encrypt(token.encode("utf-8"))
+            return {"token_dpapi_b64": base64.b64encode(cipher).decode("ascii")}
+        except Exception:
+            pass
+    return {"token": token}
+
+
+def _decode_session_token(sess: dict) -> str:
+    b64 = str(sess.get("token_dpapi_b64") or "").strip()
+    if b64 and sys.platform == "win32":
+        try:
+            return dpapi_decrypt(base64.b64decode(b64)).decode("utf-8")
+        except Exception:
+            return ""
+    return str(sess.get("token") or "")
+
+
+def _request_boot_code(host: str, port: int, token: str) -> str:
+    req = urllib.request.Request(
+        f"http://{host}:{port}/api/session/boot-code",
+        method="POST",
+        headers={"X-Vault-Token": token},
+    )
+    with urllib.request.urlopen(req, timeout=2.0) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+        return str(payload.get("boot_code") or "")
 
 
 def _find_app_browser() -> str | None:
@@ -84,12 +117,14 @@ def launch(root: Path | None = None, no_browser: bool = False, *, quiet: bool = 
     preferred_port = int(cfg["server"]["port"])
     sess_file = _session_file(paths)
 
-    # 1. 若已有活跃实例，直接复用并弹出窗口
+    # 1. 若已有活跃实例，申请一次性短时启动码并弹出窗口（避免长期令牌进入 URL/浏览器历史）
     if sess_file.exists():
         try:
             sess = json.loads(sess_file.read_text(encoding="utf-8"))
-            if _is_healthy(sess["host"], int(sess["port"])):
-                url = f"http://{sess['host']}:{sess['port']}/?token={sess['token']}"
+            sess_token = _decode_session_token(sess)
+            if sess_token and _is_healthy(sess["host"], int(sess["port"])):
+                boot_code = _request_boot_code(sess["host"], int(sess["port"]), sess_token)
+                url = f"http://{sess['host']}:{sess['port']}/?boot={boot_code}"
                 if not no_browser:
                     _open_window(url, paths)
                 if not quiet:
@@ -98,9 +133,10 @@ def launch(root: Path | None = None, no_browser: bool = False, *, quiet: bool = 
         except Exception:
             pass
 
-    # 2. 启动全新本地服务进程（绑定 127.0.0.1 + 随机一次性 Token）
+    # 2. 启动全新本地服务进程（绑定 127.0.0.1 + 随机 Token + 一次性启动码）
     port = _pick_free_port(host, preferred_port)
     token = secrets.token_urlsafe(24)
+    boot_code = secrets.token_urlsafe(24)
 
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -108,6 +144,7 @@ def launch(root: Path | None = None, no_browser: bool = False, *, quiet: bool = 
     env["PYTHONPATH"] = str(paths.root)
     env["LOCAL_VAULT_ROOT"] = str(paths.root)
     env["LOCAL_VAULT_SESSION_TOKEN"] = token
+    env["LOCAL_VAULT_BOOT_CODE"] = boot_code
 
     py_exe = str(paths.root / ".venv" / "Scripts" / "python.exe")
     if not Path(py_exe).exists():
@@ -126,9 +163,10 @@ def launch(root: Path | None = None, no_browser: bool = False, *, quiet: bool = 
             creationflags=creation_flags,
         )
 
+    sess_payload = {"pid": proc.pid, "host": host, "port": port, **_encode_session_token(token)}
     atomic_write_text(
         sess_file,
-        json.dumps({"pid": proc.pid, "host": host, "port": port, "token": token}, ensure_ascii=False, indent=2),
+        json.dumps(sess_payload, ensure_ascii=False, indent=2),
     )
     atomic_write_text(paths.server_pid_file, str(proc.pid))
 
@@ -148,7 +186,7 @@ def launch(root: Path | None = None, no_browser: bool = False, *, quiet: bool = 
             print(f"启动本地保险箱服务失败，请查看日志: {log_path}", file=sys.stderr)
         return 1
 
-    url = f"http://{host}:{port}/?token={token}"
+    url = f"http://{host}:{port}/?boot={boot_code}"
     if not no_browser:
         _open_window(url, paths)
     if not quiet:
@@ -164,10 +202,11 @@ def stop_server(root: Path | None = None) -> int:
     if sess_file.exists():
         try:
             sess = json.loads(sess_file.read_text(encoding="utf-8"))
+            sess_token = _decode_session_token(sess)
             req = urllib.request.Request(
                 f"http://{sess['host']}:{sess['port']}/api/shutdown",
                 method="POST",
-                headers={"X-Vault-Token": sess["token"]},
+                headers={"X-Vault-Token": sess_token},
             )
             with urllib.request.urlopen(req, timeout=2.0):
                 stopped = True

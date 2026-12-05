@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 
 @dataclass
@@ -22,18 +23,29 @@ class OutputRedactor:
             except Exception:
                 text = ""
             b64 = base64.b64encode(value).decode("ascii")
+            b64url = base64.urlsafe_b64encode(value).decode("ascii")
             self._register(label, b64, min_len=6)
+            self._register(label, b64url, min_len=6)
         else:
             text = str(value)
-            b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            raw_bytes = text.encode("utf-8")
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            b64url = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
             self._register(label, b64, min_len=6)
+            self._register(label, b64url, min_len=6)
 
         if not text:
             return
         self._register(label, text, min_len=4)
+        url_quoted = quote(text, safe="")
+        if url_quoted != text:
+            self._register(label, url_quoted, min_len=6)
         stripped = text.strip()
         if stripped != text:
             self._register(label, stripped, min_len=4)
+            stripped_quoted = quote(stripped, safe="")
+            if stripped_quoted != stripped:
+                self._register(label, stripped_quoted, min_len=6)
 
         # 若为多行配置/私钥，额外注册较长的非注释行，防止部分行泄露
         lines = text.splitlines()

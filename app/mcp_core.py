@@ -6,19 +6,22 @@ import base64
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .bridge import AgentBridge
-from .config import VaultPaths, atomic_write_bytes, build_paths, load_config
-from .grants import GrantNotFoundError, GrantStore
+from .config import MAX_ATTACHMENT_BYTES, VaultPaths, atomic_write_bytes, build_paths, load_config
+from .dpapi import cleanup_stale_ephemeral_dirs
+from .grants import GrantConflictError, GrantNotFoundError, GrantStore
 from .runner import RunnerError, run_with_secrets
 from .vault_kdbx import KdbxVaultManager, VaultError
 
 PROTOCOL_VERSION = "2024-11-05"
 APP_RESOURCE_URI = "ui://local-vault/app.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
+AGENT_ONLY_TOOL_NAMES = frozenset({"vault_list_grants", "vault_check_grant", "vault_run_with_secrets"})
 
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 PANE_ENTRYPOINT_META = {
@@ -247,7 +250,9 @@ def _app_only_tools() -> list[dict[str, Any]]:
     ]
 
 
-def _tool_definitions() -> list[dict[str, Any]]:
+def _tool_definitions(*, agent_only: bool = False) -> list[dict[str, Any]]:
+    if agent_only:
+        return [t for t in _model_visible_tools() if t["name"] in AGENT_ONLY_TOOL_NAMES]
     return _model_visible_tools() + _app_only_tools()
 
 
@@ -256,12 +261,25 @@ class VaultMCPHandler:
     处理 JSON-RPC 2.0 MCP 请求：
     - Agent 工具（vault_list_grants / vault_check_grant / vault_run_with_secrets）仅依赖 Layer 2 DPAPI，
       不受主库锁定影响；
-    - MCP App 侧边栏界面通过 ui://local-vault/app.html 与 visibility=['app'] 工具独立交互。
+    - MCP App 侧边栏界面通过 ui://local-vault/app.html 与 visibility=['app'] 工具独立交互；
+    - 当 agent_only=True（外部客户端模式）时，服务端彻底关闭所有管理面板工具与 UI 资源。
     """
 
-    def __init__(self, paths: VaultPaths, grant_store: GrantStore | None = None) -> None:
+    def __init__(
+        self,
+        paths: VaultPaths,
+        grant_store: GrantStore | None = None,
+        *,
+        agent_only: bool | None = None,
+    ) -> None:
         self.paths = paths
+        cleanup_stale_ephemeral_dirs(paths.ephemeral_dir)
         self.grant_store = grant_store or GrantStore(paths)
+        if agent_only is None:
+            env_flag = os.environ.get("LOCAL_VAULT_AGENT_ONLY", "").strip().lower()
+            self.agent_only = env_flag in ("1", "true", "yes", "on")
+        else:
+            self.agent_only = bool(agent_only)
         cfg = load_config(paths)
         auto_lock_min = int(cfg.get("security", {}).get("auto_lock_minutes", 15))
         self.clipboard_clear_sec = int(cfg.get("security", {}).get("clipboard_clear_seconds", 15))
@@ -310,8 +328,10 @@ class VaultMCPHandler:
             if method == "ping":
                 return self._ok(req_id, {})
             if method == "tools/list":
-                return self._ok(req_id, {"tools": _tool_definitions()})
+                return self._ok(req_id, {"tools": _tool_definitions(agent_only=self.agent_only)})
             if method == "resources/list":
+                if self.agent_only:
+                    return self._ok(req_id, {"resources": []})
                 return self._ok(
                     req_id,
                     {
@@ -327,6 +347,8 @@ class VaultMCPHandler:
                     },
                 )
             if method == "resources/read":
+                if self.agent_only:
+                    return self._error(req_id, -32602, "当前服务处于 agent-only 隔离模式，不提供管理面板资源。")
                 uri = str(params.get("uri") or "")
                 if uri != APP_RESOURCE_URI:
                     return self._error(req_id, -32602, f"Unknown resource URI: {uri}")
@@ -346,6 +368,8 @@ class VaultMCPHandler:
             if method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 arguments = params.get("arguments") or {}
+                if not isinstance(arguments, dict):
+                    raise ValueError("tools/call 的 arguments 必须是 JSON 对象。")
                 result = self._call_tool(tool_name, arguments)
                 return self._ok(
                     req_id,
@@ -361,7 +385,7 @@ class VaultMCPHandler:
                     },
                 )
             return self._error(req_id, -32601, f"Method not found: {method}")
-        except (GrantNotFoundError, RunnerError, VaultError, ValueError) as exc:
+        except (GrantNotFoundError, GrantConflictError, RunnerError, VaultError, ValueError) as exc:
             err_payload = {"ok": False, "error": str(exc)}
             return self._ok(
                 req_id,
@@ -393,6 +417,9 @@ class VaultMCPHandler:
         return self._enrich_status(self.vault.status())
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.agent_only and name not in AGENT_ONLY_TOOL_NAMES:
+            raise ValueError(f"当前处于 agent-only 安全隔离模式，禁止调用管理工具: {name}")
+
         # === 1. AI 模型可见的零明文工具 ===
         if name == "open_local_vault":
             st = self._status_payload()
@@ -497,6 +524,7 @@ class VaultMCPHandler:
                 notes=str(args.get("notes") or ""),
                 notes_public=str(args.get("notes_public") or ""),
                 agent_allowed=bool(args.get("agent_allowed", False)),
+                allowed_commands=str(args.get("allowed_commands") or ""),
             )
             entry["ok"] = True
             return entry
@@ -514,6 +542,7 @@ class VaultMCPHandler:
                 "notes",
                 "notes_public",
                 "agent_allowed",
+                "allowed_commands",
             )
             kwargs = {k: args[k] for k in allowed_fields if k in args}
             entry = self.vault.update_entry(uuid, **kwargs)
@@ -531,8 +560,8 @@ class VaultMCPHandler:
 
         if name == "app_vault_upload_attachment":
             data = base64.b64decode(str(args.get("content_b64") or ""))
-            if len(data) > 25 * 1024 * 1024:
-                raise VaultError("单个附件大小不能超过 25 MB。")
+            if len(data) > MAX_ATTACHMENT_BYTES:
+                raise VaultError(f"单个附件大小不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB。")
             entry = self.vault.upload_attachment(str(args.get("uuid") or ""), str(args.get("filename") or "config.conf"), data)
             entry["ok"] = True
             return entry

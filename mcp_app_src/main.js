@@ -7,12 +7,13 @@ import {
 (() => {
   "use strict";
 
-  const app = new App({ name: "本地保险箱", version: "1.0.4" }, {}, { autoResize: false });
+  const app = new App({ name: "本地保险箱", version: "1.0.5" }, {}, { autoResize: false });
 
   const state = {
     connected: false,
     initialized: false,
     unlocked: false,
+    lockEpoch: 0,
     vaultDir: "",
     vaultPath: "",
     autoLockSeconds: 900,
@@ -195,8 +196,34 @@ import {
     }
   }
 
+  function clearSensitiveUIOnLock() {
+    state.lockEpoch += 1;
+    state.entries = [];
+    state.grants = [];
+    state.editingEntry = null;
+    state.pendingFiles = [];
+    state.editorTarget = null;
+
+    ["entry-modal", "editor-modal", "history-modal", "dir-modal"].forEach((id) => {
+      const el = $(id);
+      if (el) el.classList.add("hidden");
+    });
+
+    resetEntryFormFields();
+    if ($("f-secret")) $("f-secret").type = "password";
+    if ($("f-pending-files")) $("f-pending-files").innerHTML = "";
+    if ($("f-attachments-list")) $("f-attachments-list").innerHTML = "";
+    if ($("editor-textarea")) $("editor-textarea").value = "";
+    if ($("editor-filename")) $("editor-filename").textContent = "";
+    if ($("editor-meta")) $("editor-meta").textContent = "";
+    if ($("history-list")) $("history-list").innerHTML = "";
+    if ($("entries-grid")) $("entries-grid").innerHTML = "";
+    if ($("agent-grants-list")) $("agent-grants-list").innerHTML = "";
+  }
+
   function showLockScreen(bannerMsg = "") {
     state.unlocked = false;
+    clearSensitiveUIOnLock();
     $("app-shell").classList.add("hidden");
     $("auth-screen").classList.remove("hidden");
     $("master-password").value = "";
@@ -506,8 +533,10 @@ import {
   }
 
   async function openTextEditor(uuid, filename) {
+    const epoch = state.lockEpoch;
     try {
       const data = await callTool("app_vault_read_attachment_text", { uuid, filename });
+      if (!state.unlocked || epoch !== state.lockEpoch) return;
       state.editorTarget = { uuid, filename };
       $("editor-filename").textContent = data.filename;
       $("editor-textarea").value = data.content;
@@ -617,7 +646,7 @@ import {
       if (state.initialized) return;
       const v = e.target.value;
       let score = 0;
-      if (v.length >= 8) score += 25;
+      if (v.length >= 10) score += 25;
       if (v.length >= 14) score += 25;
       if (/[A-Z]/.test(v) && /[a-z]/.test(v)) score += 20;
       if (/\d/.test(v)) score += 15;
@@ -625,7 +654,7 @@ import {
       const fill = $("pwd-strength-fill");
       fill.style.width = `${Math.min(100, score)}%`;
       fill.style.background = score >= 75 ? "#10b981" : score >= 45 ? "#f59e0b" : "#f43f5e";
-      $("pwd-strength-label").textContent = score >= 75 ? "强度：高（推荐）" : score >= 45 ? "强度：中，建议更长" : "强度：弱，请至少 8 位以上";
+      $("pwd-strength-label").textContent = score >= 75 ? "强度：高（推荐）" : score >= 45 ? "强度：中，建议更长" : "强度：弱，请至少 10 位以上";
     });
 
     async function handleAuthSubmit() {
@@ -852,12 +881,15 @@ import {
       if (!btn) return;
       const uuid = btn.dataset.uuid;
       if (!uuid) return;
+      const epoch = state.lockEpoch;
       try {
         if (btn.classList.contains("act-copy")) {
           const detail = await callTool("app_vault_get_entry", { uuid });
+          if (!state.unlocked || epoch !== state.lockEpoch) return;
           await copySensitive(detail.secret || "", detail.title);
         } else if (btn.classList.contains("act-edit")) {
           const detail = await callTool("app_vault_get_entry", { uuid });
+          if (!state.unlocked || epoch !== state.lockEpoch) return;
           openEntryModal(detail);
         } else if (btn.classList.contains("act-preview")) {
           await openTextEditor(uuid, btn.dataset.file);

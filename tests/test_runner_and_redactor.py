@@ -112,6 +112,79 @@ class TestRunnerAndRedactor(unittest.TestCase):
             self.assertFalse(temp_file.exists())
             self.assertEqual(list(paths.ephemeral_dir.iterdir()), [])
 
+    def test_minimal_env_url_redaction_allowlist_and_stale_cleanup(self) -> None:
+        """高危 #1 & 中危 #3 回归：最小化环境变量隔离、URL 编码脱敏、程序白名单拦截、启动清理残留临时目录。"""
+        import os
+        from urllib.parse import quote
+
+        from app.dpapi import cleanup_stale_ephemeral_dirs
+        from app.runner import RunnerError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = build_paths(tmp)
+            grants = GrantStore(paths)
+            secret_val = "tok+val/abc=123456789"
+            grants.sync_env_grant(
+                grant_id="allowlisted_key",
+                entry_uuid="u-3",
+                kind="api_key",
+                title="白名单测试",
+                env_name="ALLOW_KEY",
+                secret_value=secret_val,
+                extra_env={"ALLOW_KEY_BASE_URL": "https://api.example.com/v1?api_key=extra_secret_7788"},
+                allowed_commands=[sys.executable],
+            )
+
+            # 验证父进程敏感环境变量不会被透传给子进程，且 URL 编码与敏感 extra_env 均被脱敏
+            old_val = os.environ.get("UNRELATED_HOST_SECRET")
+            os.environ["UNRELATED_HOST_SECRET"] = "must_not_leak_to_child"
+            try:
+                script = (
+                    "import os, urllib.parse\n"
+                    "print('HAS_UNRELATED=' + str('UNRELATED_HOST_SECRET' in os.environ))\n"
+                    "print('QUOTED=' + urllib.parse.quote(os.environ['ALLOW_KEY'], safe=''))\n"
+                    "print('EXTRA=' + os.environ['ALLOW_KEY_BASE_URL'])\n"
+                )
+                res = run_with_secrets(
+                    paths,
+                    grants,
+                    command=sys.executable,
+                    args=["-c", script],
+                    secret_ids=["allowlisted_key"],
+                )
+            finally:
+                if old_val is None:
+                    os.environ.pop("UNRELATED_HOST_SECRET", None)
+                else:
+                    os.environ["UNRELATED_HOST_SECRET"] = old_val
+
+            self.assertTrue(res["ok"], msg=res["stderr"])
+            self.assertIn("HAS_UNRELATED=False", res["stdout"])
+            self.assertNotIn(quote(secret_val, safe=""), res["stdout"])
+            self.assertNotIn("extra_secret_7788", res["stdout"])
+
+            # 零授权调用必须被拒绝
+            with self.assertRaises(RunnerError):
+                run_with_secrets(paths, grants, command=sys.executable, args=["-c", "print(1)"])
+
+            # 非白名单程序必须被拦截
+            with self.assertRaises(RunnerError):
+                run_with_secrets(
+                    paths,
+                    grants,
+                    command="cmd.exe",
+                    args=["/c", "echo hi"],
+                    secret_ids=["allowlisted_key"],
+                )
+
+            # 启动清扫遗留临时目录
+            stale = paths.ephemeral_dir / "run_stale_123456"
+            stale.mkdir(parents=True, exist_ok=True)
+            (stale / "leftover.yaml").write_text("secret: stale", encoding="utf-8")
+            cleaned = cleanup_stale_ephemeral_dirs(paths.ephemeral_dir)
+            self.assertEqual(cleaned, 1)
+            self.assertFalse(stale.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

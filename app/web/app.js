@@ -1,18 +1,12 @@
 (() => {
   "use strict";
 
-  // 从 URL 捕获一次性会话 Token 并立即抹除地址栏参数
-  const urlParams = new URLSearchParams(window.location.search);
-  const queryToken = urlParams.get("token");
-  if (queryToken) {
-    sessionStorage.setItem("lv_token", queryToken);
-    window.history.replaceState({}, document.title, window.location.pathname);
-  }
-
+  // 兼容旧版或显式 Header 模式：默认优先由服务端 HttpOnly Cookie 认证
   const state = {
     token: sessionStorage.getItem("lv_token") || "",
     initialized: false,
     unlocked: false,
+    lockEpoch: 0,
     vaultDir: "",
     vaultPath: "",
     remainingLockSeconds: 0,
@@ -63,11 +57,13 @@
 
   async function api(path, options = {}) {
     const headers = new Headers(options.headers || {});
-    headers.set("X-Vault-Token", state.token);
+    if (state.token) {
+      headers.set("X-Vault-Token", state.token);
+    }
     if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
-    const resp = await fetch(path, { ...options, headers });
+    const resp = await fetch(path, { credentials: "same-origin", ...options, headers });
     if (resp.status === 423) {
       showLockScreen("超过无操作时限已自动锁定（后台已授权 Agent 不受影响）");
       throw new Error("保险箱已锁定");
@@ -79,6 +75,41 @@
       throw new Error(msg);
     }
     return data;
+  }
+
+  async function downloadViaFetch(url, fallbackName) {
+    const headers = new Headers();
+    if (state.token) {
+      headers.set("X-Vault-Token", state.token);
+    }
+    const resp = await fetch(url, { credentials: "same-origin", headers });
+    if (resp.status === 423) {
+      showLockScreen("超过无操作时限已自动锁定（后台已授权 Agent 不受影响）");
+      throw new Error("保险箱已锁定");
+    }
+    if (!resp.ok) {
+      let msg = resp.statusText;
+      try {
+        const j = await resp.json();
+        if (j && j.detail) msg = j.detail;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const disp = resp.headers.get("content-disposition") || "";
+    const match = disp.match(/filename="([^"]+)"/i);
+    const filename = (match && match[1]) ? match[1] : fallbackName;
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    }
   }
 
   function formatCountdown(sec) {
@@ -119,8 +150,40 @@
     }
   }
 
+  function clearSensitiveUIOnLock() {
+    state.lockEpoch += 1;
+    state.entries = [];
+    state.grants = [];
+    state.editingEntry = null;
+    state.pendingFiles = [];
+    state.editorTarget = null;
+
+    ["entry-modal", "editor-modal", "history-modal", "dir-modal"].forEach((id) => {
+      const el = $(id);
+      if (el) el.classList.add("hidden");
+    });
+
+    const form = $("entry-form");
+    if (form && typeof form.reset === "function") form.reset();
+    if ($("f-uuid")) $("f-uuid").value = "";
+    if ($("f-secret")) {
+      $("f-secret").value = "";
+      $("f-secret").type = "password";
+    }
+    if ($("f-notes")) $("f-notes").value = "";
+    if ($("f-pending-files")) $("f-pending-files").innerHTML = "";
+    if ($("f-attachments-list")) $("f-attachments-list").innerHTML = "";
+    if ($("editor-textarea")) $("editor-textarea").value = "";
+    if ($("editor-filename")) $("editor-filename").textContent = "";
+    if ($("editor-meta")) $("editor-meta").textContent = "";
+    if ($("history-list")) $("history-list").innerHTML = "";
+    if ($("entries-grid")) $("entries-grid").innerHTML = "";
+    if ($("agent-grants-list")) $("agent-grants-list").innerHTML = "";
+  }
+
   function showLockScreen(bannerMsg = "") {
     state.unlocked = false;
+    clearSensitiveUIOnLock();
     $("app-shell").classList.add("hidden");
     $("auth-screen").classList.remove("hidden");
     $("master-password").value = "";
@@ -391,8 +454,10 @@
   }
 
   async function openTextEditor(uuid, filename) {
+    const epoch = state.lockEpoch;
     try {
       const data = await api(`/api/entries/${encodeURIComponent(uuid)}/attachments/${encodeURIComponent(filename)}/text`);
+      if (!state.unlocked || epoch !== state.lockEpoch) return;
       state.editorTarget = { uuid, filename };
       $("editor-filename").textContent = data.filename;
       $("editor-textarea").value = data.content;
@@ -403,9 +468,14 @@
     }
   }
 
-  function downloadAttachment(uuid, filename) {
-    const url = `/api/entries/${encodeURIComponent(uuid)}/attachments/${encodeURIComponent(filename)}?token=${encodeURIComponent(state.token)}`;
-    window.open(url, "_blank");
+  async function downloadAttachment(uuid, filename) {
+    try {
+      const url = `/api/entries/${encodeURIComponent(uuid)}/attachments/${encodeURIComponent(filename)}`;
+      await downloadViaFetch(url, filename);
+      toast(`已导出 ${filename}`);
+    } catch (err) {
+      toast(`导出失败: ${err.message}`, "err");
+    }
   }
 
   async function quickIngestFiles(fileList) {
@@ -451,7 +521,7 @@
     if (state.initialized) return;
     const v = e.target.value;
     let score = 0;
-    if (v.length >= 8) score += 25;
+    if (v.length >= 10) score += 25;
     if (v.length >= 14) score += 25;
     if (/[A-Z]/.test(v) && /[a-z]/.test(v)) score += 20;
     if (/\d/.test(v)) score += 15;
@@ -459,7 +529,7 @@
     const fill = $("pwd-strength-fill");
     fill.style.width = `${Math.min(100, score)}%`;
     fill.style.background = score >= 75 ? "#10b981" : score >= 45 ? "#f59e0b" : "#f43f5e";
-    $("pwd-strength-label").textContent = score >= 75 ? "强度：高（推荐）" : score >= 45 ? "强度：中，建议更长" : "强度：弱，请至少 8 位以上";
+    $("pwd-strength-label").textContent = score >= 75 ? "强度：高（推荐）" : score >= 45 ? "强度：中，建议更长" : "强度：弱，请至少 10 位以上";
   });
 
   $("auth-form").addEventListener("submit", async (e) => {
@@ -650,17 +720,20 @@
     if (!btn) return;
     const uuid = btn.dataset.uuid;
     if (!uuid) return;
+    const epoch = state.lockEpoch;
     try {
       if (btn.classList.contains("act-copy")) {
         const detail = await api(`/api/entries/${encodeURIComponent(uuid)}`);
+        if (!state.unlocked || epoch !== state.lockEpoch) return;
         await copySensitive(detail.secret || "", detail.title);
       } else if (btn.classList.contains("act-edit")) {
         const detail = await api(`/api/entries/${encodeURIComponent(uuid)}`);
+        if (!state.unlocked || epoch !== state.lockEpoch) return;
         openEntryModal(detail);
       } else if (btn.classList.contains("act-preview")) {
         await openTextEditor(uuid, btn.dataset.file);
       } else if (btn.classList.contains("act-download")) {
-        downloadAttachment(uuid, btn.dataset.file);
+        await downloadAttachment(uuid, btn.dataset.file);
       }
     } catch (err) {
       toast(err.message, "err");
@@ -819,9 +892,13 @@
   });
 
   // 顶部与侧边栏安全操作
-  $("btn-backup").addEventListener("click", () => {
-    window.open(`/api/vault/backup?token=${encodeURIComponent(state.token)}`, "_blank");
-    toast("已开始导出标准 .kdbx 加密备份副本");
+  $("btn-backup").addEventListener("click", async () => {
+    try {
+      await downloadViaFetch("/api/vault/backup", "vault_backup.kdbx");
+      toast("已导出标准 .kdbx 加密备份副本");
+    } catch (err) {
+      toast(`导出备份失败: ${err.message}`, "err");
+    }
   });
 
   $("btn-lock").addEventListener("click", async () => {

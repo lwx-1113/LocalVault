@@ -11,6 +11,7 @@ from pathlib import Path
 FORBIDDEN_PREFIXES = (
     "vault/",
     "runtime/",
+    "memory/",
     "adapters/generated/",
     ".venv/",
 )
@@ -27,6 +28,7 @@ FORBIDDEN_SUFFIXES = (
 FORBIDDEN_EXACT = {
     "config.local.json",
     "handoff.md",
+    ".env",
 }
 
 def _build_secret_patterns() -> list[tuple[str, re.Pattern[str]]]:
@@ -58,18 +60,38 @@ def _git_tracked_and_staged(root: Path) -> list[str]:
     return sorted(files)
 
 
+def _read_repo_file_text(root: Path, rel: str, use_git_index: bool) -> str | None:
+    if use_git_index:
+        proc = subprocess.run(
+            ["git", "show", f":{rel}"],
+            cwd=str(root),
+            shell=False,
+            capture_output=True,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.decode("utf-8", errors="ignore")
+    full = root / rel
+    if not full.exists() or not full.is_file():
+        return None
+    try:
+        return full.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+
 def scan_repository(root: Path) -> list[str]:
-    """扫描仓库中被 Git 追踪或暂存的文件，返回所有违规项列表（为空表示安全通过）。"""
+    """扫描仓库中被 Git 追踪或暂存的实际内容，返回所有违规项列表（为空表示安全通过）。"""
     violations: list[str] = []
-    files = _git_tracked_and_staged(root)
+    has_git = (root / ".git").exists()
+    files = _git_tracked_and_staged(root) if has_git else []
 
     # 若尚未初始化 git，回退扫描工作树（跳过 .gitignore 中的已知隔离目录）
-    if not (root / ".git").exists():
+    if not has_git:
         for p in root.rglob("*"):
             if not p.is_file():
                 continue
             rel = p.relative_to(root).as_posix()
-            if any(rel.startswith(pref) for pref in (".git/", ".venv/", "vault/", "runtime/", "adapters/generated/")):
+            if any(rel.startswith(pref) for pref in (".git/", ".venv/", "vault/", "runtime/", "memory/", "adapters/generated/")):
                 continue
             if "/__pycache__/" in f"/{rel}/":
                 continue
@@ -78,29 +100,30 @@ def scan_repository(root: Path) -> list[str]:
 
     for rel in files:
         lower = rel.lower()
+        name_lower = Path(rel).name.lower()
         if any(lower.startswith(pref) for pref in FORBIDDEN_PREFIXES):
             violations.append(f"[禁止追踪目录] {rel}")
             continue
         if any(lower.endswith(suf) for suf in FORBIDDEN_SUFFIXES):
             violations.append(f"[禁止追踪敏感后缀] {rel}")
             continue
-        if Path(rel).name.lower() in FORBIDDEN_EXACT:
+        if name_lower in FORBIDDEN_EXACT or name_lower.startswith(".env."):
             violations.append(f"[禁止追踪本机配置] {rel}")
             continue
 
-        full = root / rel
-        if not full.exists() or not full.is_file():
+        # 跳过自身规则定义文件
+        if rel in ("scripts/pre_push_check.py",):
             continue
-        # 跳过自身规则定义文件与单元测试中的模拟假数据文件
-        if rel in ("scripts/pre_push_check.py",) or rel.startswith("tests/"):
+        text = _read_repo_file_text(root, rel, use_git_index=has_git)
+        if text is None:
             continue
-        try:
-            text = full.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for label, regex in SECRET_PATTERNS:
-            if regex.search(text):
-                violations.append(f"[疑似敏感内容:{label}] {rel}")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            # 允许测试文件中显式标记 # mock-secret 的假密钥样例
+            if rel.startswith("tests/") and "# mock-secret" in line:
+                continue
+            for label, regex in SECRET_PATTERNS:
+                if regex.search(line):
+                    violations.append(f"[疑似敏感内容:{label}] {rel}:{lineno}")
 
     return violations
 

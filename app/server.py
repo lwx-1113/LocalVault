@@ -12,15 +12,18 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from urllib.parse import urlsplit
+
+from fastapi import Cookie, Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
 from .bridge import AgentBridge
-from .config import VaultPaths, build_paths, load_config
-from .grants import GrantStore
+from .config import MAX_ATTACHMENT_BYTES, VaultPaths, build_paths, load_config
+from .dpapi import cleanup_stale_ephemeral_dirs
+from .grants import GrantConflictError, GrantStore
 from .vault_kdbx import (
     KdbxVaultManager,
     VaultAuthError,
@@ -46,6 +49,7 @@ class EntryCreatePayload(BaseModel):
     notes: str = ""
     notes_public: str = ""
     agent_allowed: bool = False
+    allowed_commands: str = ""
 
 
 class EntryUpdatePayload(BaseModel):
@@ -59,6 +63,7 @@ class EntryUpdatePayload(BaseModel):
     notes: str | None = None
     notes_public: str | None = None
     agent_allowed: bool | None = None
+    allowed_commands: str | None = None
 
 
 class ToggleGrantPayload(BaseModel):
@@ -79,7 +84,8 @@ class SwitchDirPayload(BaseModel):
 
 
 def _pick_folder_native(initial_dir: str = "", timeout_sec: int = 90) -> str | None:
-    """通过独立子进程弹出 Windows 原生文件夹选择框（强制置顶显示，避免被压在窗口后面）。"""
+    """通过独立子进程弹出 Windows 原生文件夹选择框（共享单轮超时，仅主方案启动异常时回退）。"""
+    deadline = time.monotonic() + max(5, int(timeout_sec))
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     tk_script = (
         "import sys, tkinter as tk\n"
@@ -96,23 +102,36 @@ def _pick_folder_native(initial_dir: str = "", timeout_sec: int = 90) -> str | N
         "if folder:\n"
         "    print(folder)\n"
     )
+    fallback_needed = False
     try:
         proc = subprocess.run(
             [sys.executable, "-X", "utf8", "-c", tk_script, initial_dir or ""],
             shell=False,
             capture_output=True,
             text=True,
-            timeout=timeout_sec,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, deadline - time.monotonic()),
             creationflags=creation_flags,
         )
         if proc.returncode == 0:
             selected = proc.stdout.strip()
             return selected or None
+        fallback_needed = True
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
+        fallback_needed = True
     except Exception:
-        pass
+        fallback_needed = True
 
-    # 回退方案：PowerShell 原生 FolderBrowserDialog（使用置顶不可见父窗体防被遮挡）
+    remaining = deadline - time.monotonic()
+    if not fallback_needed or remaining <= 2.0:
+        return None
+
+    # 仅在 Tkinter 无法启动时回退 PowerShell 原生 FolderBrowserDialog（共享剩余截止时间）
     ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$f = New-Object System.Windows.Forms.Form; "
         "$f.TopMost = $true; $f.StartPosition = 'CenterScreen'; "
@@ -128,7 +147,9 @@ def _pick_folder_native(initial_dir: str = "", timeout_sec: int = 90) -> str | N
             shell=False,
             capture_output=True,
             text=True,
-            timeout=timeout_sec,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, remaining),
             creationflags=creation_flags,
         )
         if proc.returncode == 0:
@@ -140,7 +161,8 @@ def _pick_folder_native(initial_dir: str = "", timeout_sec: int = 90) -> str | N
 
 
 def _save_file_native(default_filename: str, initial_dir: str = "", timeout_sec: int = 90) -> str | None:
-    """通过独立子进程弹出 Windows 原生「另存为」对话框（强制置顶，彻底规避 iframe 沙箱下载拦截）。"""
+    """通过独立子进程弹出 Windows 原生「另存为」对话框（共享单轮超时，仅主方案启动异常时回退）。"""
+    deadline = time.monotonic() + max(5, int(timeout_sec))
     clean_name = Path(default_filename or "export.bin").name
     ext = Path(clean_name).suffix
     if not initial_dir:
@@ -172,25 +194,38 @@ def _save_file_native(default_filename: str, initial_dir: str = "", timeout_sec:
         "if path:\n"
         "    print(path)\n"
     )
+    fallback_needed = False
     try:
         proc = subprocess.run(
             [sys.executable, "-X", "utf8", "-c", tk_script, clean_name, initial_dir, ext],
             shell=False,
             capture_output=True,
             text=True,
-            timeout=timeout_sec,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, deadline - time.monotonic()),
             creationflags=creation_flags,
         )
         if proc.returncode == 0:
             selected = proc.stdout.strip()
             return selected or None
+        fallback_needed = True
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
+        fallback_needed = True
     except Exception:
-        pass
+        fallback_needed = True
 
-    # 回退方案：PowerShell 原生 SaveFileDialog
+    remaining = deadline - time.monotonic()
+    if not fallback_needed or remaining <= 2.0:
+        return None
+
+    # 仅在 Tkinter 无法启动时回退 PowerShell 原生 SaveFileDialog
     safe_name = clean_name.replace("'", "''")
     safe_dir = initial_dir.replace("'", "''")
     ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$f = New-Object System.Windows.Forms.Form; "
         "$f.TopMost = $true; $f.StartPosition = 'CenterScreen'; "
@@ -208,7 +243,9 @@ def _save_file_native(default_filename: str, initial_dir: str = "", timeout_sec:
             shell=False,
             capture_output=True,
             text=True,
-            timeout=timeout_sec,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1.0, remaining),
             creationflags=creation_flags,
         )
         if proc.returncode == 0:
@@ -219,8 +256,39 @@ def _save_file_native(default_filename: str, initial_dir: str = "", timeout_sec:
     return None
 
 
-def create_app(root: Path | str | None = None, session_token: str | None = None) -> FastAPI:
+def _is_local_host(host_header: str) -> bool:
+    raw = str(host_header or "").strip().lower()
+    if not raw:
+        return False
+    # 剥离端口（兼容 IPv6 [::1]:port）
+    if raw.startswith("["):
+        host = raw.split("]", 1)[0].lstrip("[")
+    else:
+        host = raw.split(":", 1)[0]
+    return host in ("127.0.0.1", "localhost", "::1", "testserver")
+
+
+def _is_local_origin(origin_or_referer: str) -> bool:
+    raw = str(origin_or_referer or "").strip()
+    if not raw:
+        return True
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in ("127.0.0.1", "localhost", "::1", "testserver")
+
+
+def create_app(
+    root: Path | str | None = None,
+    session_token: str | None = None,
+    boot_code: str | None = None,
+) -> FastAPI:
     paths: VaultPaths = build_paths(root)
+    cleanup_stale_ephemeral_dirs(paths.ephemeral_dir)
     cfg = load_config(paths)
     auto_lock_min = int(cfg.get("security", {}).get("auto_lock_minutes", 15))
     clipboard_clear_sec = int(cfg.get("security", {}).get("clipboard_clear_seconds", 15))
@@ -230,17 +298,61 @@ def create_app(root: Path | str | None = None, session_token: str | None = None)
     bridge = AgentBridge(paths)
     token = session_token or os.environ.get("LOCAL_VAULT_SESSION_TOKEN") or secrets.token_urlsafe(24)
 
+    # 一次性短时启动码池：code -> expire_monotonic
+    boot_lock = threading.Lock()
+    boot_codes: dict[str, float] = {}
+    initial_boot = boot_code or os.environ.get("LOCAL_VAULT_BOOT_CODE") or ""
+    if initial_boot:
+        boot_codes[initial_boot] = time.monotonic() + 60.0
+
+    def _issue_boot_code(ttl_sec: float = 60.0) -> str:
+        code = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with boot_lock:
+            expired = [k for k, exp in boot_codes.items() if exp <= now]
+            for k in expired:
+                boot_codes.pop(k, None)
+            boot_codes[code] = now + ttl_sec
+        return code
+
+    def _consume_boot_code(code: str) -> bool:
+        if not code:
+            return False
+        now = time.monotonic()
+        with boot_lock:
+            exp = boot_codes.pop(code, None)
+            return exp is not None and exp > now
+
     app = FastAPI(title="LocalVault", version=__version__, docs_url=None, redoc_url=None)
     app.state.paths = paths
     app.state.vault = vault
     app.state.grant_store = grant_store
     app.state.session_token = token
 
+    @app.middleware("http")
+    async def local_security_middleware(request: Request, call_next):
+        host_hdr = request.headers.get("host", "")
+        if host_hdr and not _is_local_host(host_hdr):
+            return JSONResponse(status_code=403, content={"detail": "仅允许从本地回环地址访问 LocalVault。"})
+
+        if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin", "")
+            referer = request.headers.get("referer", "")
+            if (origin and not _is_local_origin(origin)) or (referer and not _is_local_origin(referer)):
+                return JSONResponse(status_code=403, content={"detail": "拒绝跨站写请求（Origin/Referer 校验未通过）。"})
+
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
     def verify_token(
         x_vault_token: str | None = Header(default=None),
-        q_token: str | None = Query(default=None, alias="token"),
+        lv_session: str | None = Cookie(default=None),
     ) -> None:
-        supplied = x_vault_token or q_token or ""
+        supplied = x_vault_token or lv_session or ""
         if not supplied or not secrets.compare_digest(supplied, token):
             raise HTTPException(status_code=401, detail="本地会话令牌无效或缺失，请从桌面快捷方式重新打开面板。")
 
@@ -251,7 +363,7 @@ def create_app(root: Path | str | None = None, session_token: str | None = None)
             return HTTPException(status_code=423, detail=str(exc))
         if isinstance(exc, VaultAuthError):
             return HTTPException(status_code=401, detail=str(exc))
-        if isinstance(exc, VaultError):
+        if isinstance(exc, (VaultError, GrantConflictError)):
             return HTTPException(status_code=400, detail=str(exc))
         return HTTPException(status_code=500, detail=str(exc))
 
@@ -259,8 +371,25 @@ def create_app(root: Path | str | None = None, session_token: str | None = None)
     def health() -> dict[str, Any]:
         return {"ok": True, "version": __version__}
 
+    @app.post("/api/session/boot-code", dependencies=[Depends(verify_token)])
+    def create_boot_code() -> dict[str, Any]:
+        return {"boot_code": _issue_boot_code(60.0), "expires_in": 60}
+
     @app.get("/", response_class=HTMLResponse)
-    def index_page() -> FileResponse:
+    def index_page(boot: str | None = None) -> Response:
+        if boot:
+            if not _consume_boot_code(boot):
+                raise HTTPException(status_code=401, detail="一次性启动码已失效或已使用，请重新打开桌面窗口。")
+            resp = RedirectResponse(url="/", status_code=302)
+            resp.set_cookie(
+                key="lv_session",
+                value=token,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+            resp.headers["Cache-Control"] = "no-store, max-age=0"
+            return resp
         return FileResponse(paths.web_dir / "index.html")
 
     app.mount("/static", StaticFiles(directory=str(paths.web_dir)), name="static")
@@ -379,9 +508,20 @@ def create_app(root: Path | str | None = None, session_token: str | None = None)
     @app.post("/api/entries/{entry_uuid}/attachments", dependencies=[Depends(verify_token)])
     async def upload_attachment(entry_uuid: str, file: UploadFile = File(...)) -> dict[str, Any]:
         try:
-            data = await file.read()
-            if len(data) > 25 * 1024 * 1024:
-                raise HTTPException(status_code=413, detail="单个附件大小不能超过 25 MB。")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await file.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ATTACHMENT_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"单个附件大小不能超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB。",
+                    )
+                chunks.append(chunk)
+            data = b"".join(chunks)
             return vault.upload_attachment(entry_uuid, file.filename or "config.conf", data)
         except HTTPException:
             raise

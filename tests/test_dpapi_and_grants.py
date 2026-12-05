@@ -30,7 +30,7 @@ class TestDPAPIAndGrants(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             paths = build_paths(tmp)
             store = GrantStore(paths)
-            secret_val = "sk-test-super-secret-value-998877"
+            secret_val = "sk-test-super-secret-value-998877"  # mock-secret
 
             store.sync_env_grant(
                 grant_id="openai_main",

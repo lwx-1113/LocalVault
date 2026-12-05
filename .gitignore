@@ -1,10 +1,13 @@
 # LocalVault 安全防线：严禁将任何加密主库、DPAPI 授权载荷、本机路径配置或虚拟环境提交至 Git
 vault/
 runtime/
+memory/
 adapters/generated/
 .venv/
 config.local.json
 HANDOFF.md
+.env
+.env.*
 *.kdbx
 *.keyx
 *.key

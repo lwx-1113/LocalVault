@@ -90,7 +90,7 @@ class TestServerHTTP(unittest.TestCase):
                     body={
                         "kind": "api_key",
                         "title": "Test OpenAI",
-                        "secret": "sk-http-test-secret-000111",
+                        "secret": "sk-http-test-secret-000111",  # mock-secret
                         "env_name": "OPENAI_API_KEY",
                         "grant_id": "openai_http",
                         "agent_allowed": True,
@@ -110,7 +110,7 @@ class TestServerHTTP(unittest.TestCase):
                 code, grants_resp = _http_json(f"{base}/api/grants", token=token)
                 self.assertEqual(code, 200)
                 self.assertEqual(grants_resp["count"], 1)
-                self.assertNotIn("sk-http-test-secret-000111", json.dumps(grants_resp))
+                self.assertNotIn("sk-http-test-secret-000111", json.dumps(grants_resp))  # mock-secret
 
                 # 测试目录预检与动态切换至独立保存文件夹（含复制迁移与重新解锁重建授权）
                 with tempfile.TemporaryDirectory() as external_dir:

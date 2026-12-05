@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wintypes
+import getpass
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -164,3 +166,43 @@ def secure_rmtree(dir_path: Path, retries: int = 6, delay_sec: float = 0.15) -> 
     except OSError:
         pass
     return not dir_path.exists()
+
+
+def restrict_dir_to_current_user(dir_path: Path) -> bool:
+    """收紧目录权限为仅当前登录用户可访问（Windows 使用 icacls，非 Windows 使用 chmod 0700）。"""
+    try:
+        dir_path.mkdir(parents=True, exist_ok=True)
+        if sys.platform != "win32":
+            os.chmod(dir_path, 0o700)
+            return True
+        user = os.environ.get("USERNAME") or getpass.getuser()
+        if not user:
+            return False
+        domain = os.environ.get("USERDOMAIN", "").strip()
+        principal = f"{domain}\\{user}" if domain else user
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["icacls", str(dir_path), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
+            shell=False,
+            capture_output=True,
+            timeout=5,
+            creationflags=creation_flags,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def cleanup_stale_ephemeral_dirs(ephemeral_root: Path) -> int:
+    """启动时安全清扫上次异常中断遗留的临时解密目录（run_*）。"""
+    if not ephemeral_root.exists() or not ephemeral_root.is_dir():
+        return 0
+    cleaned = 0
+    for child in list(ephemeral_root.iterdir()):
+        if child.is_dir() and child.name.startswith("run_"):
+            if secure_rmtree(child, retries=4, delay_sec=0.1):
+                cleaned += 1
+        elif child.is_file():
+            if secure_delete(child, retries=4, delay_sec=0.1):
+                cleaned += 1
+    return cleaned

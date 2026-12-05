@@ -1,0 +1,14 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 18923
+  },
+  "security": {
+    "auto_lock_minutes": 15,
+    "clipboard_clear_seconds": 15
+  },
+  "vault": {
+    "dir": "",
+    "filename": "vault.kdbx"
+  }
+}

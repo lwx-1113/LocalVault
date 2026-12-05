@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+from urllib.parse import urlsplit, urlunsplit
+
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+MIN_NEW_MASTER_PASSWORD_LEN = 10
 
 VALID_KINDS = ("password", "api_key", "network_config")
 
@@ -107,7 +114,7 @@ def build_paths(
     # 保存目录优先级：显式参数 > 环境变量 LOCAL_VAULT_DATA_DIR > config.local.json > 默认 <root>/vault
     if vault_dir is not None and str(vault_dir).strip():
         resolved_vault_dir = Path(vault_dir).expanduser().resolve()
-    elif os.environ.get("LOCAL_VAULT_DATA_DIR", "").strip() and root is None:
+    elif os.environ.get("LOCAL_VAULT_DATA_DIR", "").strip():
         resolved_vault_dir = Path(os.environ["LOCAL_VAULT_DATA_DIR"].strip()).expanduser().resolve()
     elif local_vault_dir:
         resolved_vault_dir = Path(local_vault_dir).expanduser().resolve()
@@ -155,6 +162,14 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 def load_config(paths: VaultPaths) -> dict[str, Any]:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    base_config_file = paths.root / "config.json"
+    if base_config_file.exists():
+        try:
+            base_cfg = json.loads(base_config_file.read_text(encoding="utf-8"))
+            if isinstance(base_cfg, dict):
+                cfg = _deep_merge(cfg, base_cfg)
+        except Exception:
+            pass
     if paths.config_local_file.exists():
         try:
             user_cfg = json.loads(paths.config_local_file.read_text(encoding="utf-8"))
@@ -229,3 +244,73 @@ def normalize_env_name(raw: str, fallback: str = "VAULT_SECRET") -> str:
 
 def is_text_filename(filename: str) -> bool:
     return Path(filename).suffix.lower() in TEXT_CONFIG_EXTENSIONS
+
+
+def sanitize_public_url(raw_url: str) -> str:
+    """脱敏公开元数据中的 URL：剥离内嵌账密、查询参数与片段，仅保留 scheme://host[:port]/path。"""
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return ""
+    if not parsed.scheme or not parsed.hostname:
+        return ""
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return urlunsplit((parsed.scheme, netloc, parsed.path or "", "", ""))
+
+
+@contextlib.contextmanager
+def cross_process_lock(lock_file: Path, timeout_sec: float = 10.0) -> Iterator[None]:
+    """跨进程互斥文件锁（Windows 使用 msvcrt.locking，其他平台使用 fcntl.flock）。"""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_file, "a+b") as fh:
+        # 确保锁文件至少有 1 字节可供区间加锁
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        locked = False
+        while True:
+            try:
+                fh.seek(0)
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"等待跨进程锁超时: {lock_file.name}")
+                time.sleep(0.03)
+        try:
+            yield
+        finally:
+            if locked:
+                try:
+                    fh.seek(0)
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass

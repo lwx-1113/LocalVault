@@ -42,7 +42,7 @@ const cspSafeHtml = baseHtml
   .replace(/type="submit"/gi, 'type="button"')
   .replace(
     "<h1>LocalVault</h1>",
-    '<h1>LocalVault <span class="tiny muted mono" style="font-weight:400">v1.0.4</span></h1>'
+    '<h1>LocalVault <span class="tiny muted mono" style="font-weight:400">v1.0.5</span></h1>'
   );
 
 const singleHtml = cspSafeHtml

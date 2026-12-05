@@ -52,7 +52,7 @@ class AgentBridge:
 
         mcp_stdio_entry = {
             "command": python_exe,
-            "args": ["-X", "utf8", "-m", "app.mcp_stdio", "--root", root_str],
+            "args": ["-X", "utf8", "-m", "app.mcp_stdio", "--root", root_str, "--agent-only"],
             "env": {
                 "PYTHONUTF8": "1",
                 "PYTHONIOENCODING": "utf-8",
@@ -64,10 +64,10 @@ class AgentBridge:
         mcp_json_text = json.dumps(mcp_json_obj, ensure_ascii=False, indent=2) + "\n"
 
         codex_toml_text = (
-            "# LocalVault (stdio MCP - 零明文安全注入)\n"
+            "# LocalVault (stdio MCP - 零明文安全注入，--agent-only 仅暴露只读与注入工具)\n"
             "[mcp_servers.local-vault]\n"
             f"command = {format_toml_string(python_exe)}\n"
-            f'args = ["-X", "utf8", "-m", "app.mcp_stdio", "--root", {format_toml_string(root_str)}]\n\n'
+            f'args = ["-X", "utf8", "-m", "app.mcp_stdio", "--root", {format_toml_string(root_str)}, "--agent-only"]\n\n'
             "[mcp_servers.local-vault.env]\n"
             'PYTHONUTF8 = "1"\n'
             'PYTHONIOENCODING = "utf-8"\n'
