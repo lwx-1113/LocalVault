@@ -1,0 +1,30 @@
+# LocalVault 安全防线：严禁将任何加密主库、DPAPI 授权载荷、本机路径配置或虚拟环境提交至 Git
+vault/
+runtime/
+adapters/generated/
+.venv/
+config.local.json
+HANDOFF.md
+*.kdbx
+*.keyx
+*.key
+*.dpapi
+*.bak
+*.log
+*.pid
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# MCP App 前端构建依赖（仅保留源码与单文件构建产物）
+mcp_app_src/node_modules/
+
+# 编辑器与系统临时文件
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalVault · 本地加密保险箱</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+
+  <!-- 锁屏 / 初始化视图 -->
+  <section id="auth-screen" class="auth-screen">
+    <div class="auth-card glass">
+      <div class="brand-hero">
+        <div class="brand-logo">LV</div>
+        <div>
+          <h1>LocalVault</h1>
+          <p class="muted">本地加密保险箱 · 标准 .kdbx + Agent 零明文安全注入</p>
+        </div>
+      </div>
+
+      <div id="auth-mode-badge" class="pill-badge">正在检测主库状态…</div>
+
+      <form id="auth-form" class="auth-form" autocomplete="off">
+        <div class="field">
+          <label for="master-password">主密码</label>
+          <div class="input-with-btn">
+            <input id="master-password" type="password" placeholder="请输入你的高强度主密码" required />
+            <button type="button" class="icon-btn" id="toggle-master-vis" title="显示/隐藏">👁</button>
+          </div>
+          <div id="pwd-strength-wrap" class="strength-wrap hidden">
+            <div class="strength-bar"><span id="pwd-strength-fill"></span></div>
+            <span id="pwd-strength-label" class="muted small">建议 12 位以上或 4 词长口令</span>
+          </div>
+        </div>
+
+        <div id="confirm-password-field" class="field hidden">
+          <label for="master-password-confirm">确认主密码</label>
+          <input id="master-password-confirm" type="password" placeholder="再次输入主密码" />
+        </div>
+
+        <p id="auth-error" class="error-text hidden"></p>
+
+        <button type="submit" id="auth-submit-btn" class="btn btn-primary btn-full">解锁保险箱</button>
+      </form>
+
+      <div class="auth-footer">
+        <div class="vault-dir-bar">
+          <div class="vault-dir-meta">
+            <span class="muted tiny">当前保存文件夹（与程序解耦，可指向同步盘/U盘）</span>
+            <div class="small mono truncate" id="auth-vault-path"></div>
+          </div>
+          <button type="button" id="btn-auth-switch-dir" class="btn btn-ghost btn-xs">选择/切换文件夹</button>
+        </div>
+        <div class="security-tip">
+          <span class="dot dot-green"></span>
+          <span id="auth-grant-note">已授权给 Agent 的条目由 Windows DPAPI 独立守护，主面板锁定不影响后台 MCP 正常调用；换电脑选好旧文件夹解锁后自动重建授权。</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 主工作台 -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar glass">
+      <div class="sidebar-top">
+        <div class="brand-mini">
+          <div class="brand-logo sm">LV</div>
+          <div>
+            <div class="brand-title">LocalVault</div>
+            <div class="brand-sub">KeePass 标准兼容</div>
+          </div>
+        </div>
+
+        <nav class="nav-list">
+          <button class="nav-item active" data-view="all">
+            <span class="nav-ico">◈</span><span>全部资产</span><span class="count-pill" id="cnt-all">0</span>
+          </button>
+          <button class="nav-item" data-view="password">
+            <span class="nav-ico">🔑</span><span>密码库</span><span class="count-pill" id="cnt-password">0</span>
+          </button>
+          <button class="nav-item" data-view="api_key">
+            <span class="nav-ico">⚡</span><span>API Key 库</span><span class="count-pill" id="cnt-api_key">0</span>
+          </button>
+          <button class="nav-item" data-view="network_config">
+            <span class="nav-ico">🌐</span><span>网络配置原件</span><span class="count-pill" id="cnt-network_config">0</span>
+          </button>
+          <div class="nav-divider"></div>
+          <button class="nav-item" data-view="agent">
+            <span class="nav-ico">🤖</span><span>Agent 授权中心</span><span class="count-pill accent" id="cnt-agent">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div class="lock-status-box">
+          <div class="row-between">
+            <span class="muted small">自动锁定倒计时</span>
+            <span id="lock-countdown" class="mono small accent-text">15:00</span>
+          </div>
+          <div class="muted tiny mono truncate" id="sidebar-vault-path"></div>
+        </div>
+
+        <div class="sidebar-actions">
+          <button id="btn-switch-dir" class="btn btn-ghost btn-sm">切换保存文件夹</button>
+          <button id="btn-backup" class="btn btn-ghost btn-sm">导出 .kdbx 备份</button>
+          <button id="btn-lock" class="btn btn-warn btn-sm">立即锁定</button>
+          <button id="btn-shutdown" class="btn btn-danger-ghost btn-sm">退出本地服务</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h2 id="view-title">全部资产</h2>
+          <span id="view-subtitle" class="muted small">统一加密收纳，单键掌控 Agent 调用权限</span>
+        </div>
+        <div class="topbar-right">
+          <div class="search-box">
+            <span class="search-ico">⌕</span>
+            <input id="search-input" type="search" placeholder="搜索标题、环境变量、文件名、备注…" />
+          </div>
+          <button id="btn-new-entry" class="btn btn-primary">+ 新增资产</button>
+        </div>
+      </header>
+
+      <!-- 快速拖拽收纳网络配置区 -->
+      <section id="quick-dropzone" class="dropzone glass hidden">
+        <div class="dropzone-inner">
+          <div class="drop-icon">⬇</div>
+          <div>
+            <strong>直接拖拽网络配置文件原件到这里</strong>
+            <p class="muted small">支持 .yaml / .conf / .json / .toml / .ovpn / .pem 等任意格式，松手自动加密入库并支持在线微调</p>
+          </div>
+          <label class="btn btn-ghost btn-sm">
+            选择文件
+            <input id="quick-file-input" type="file" multiple hidden />
+          </label>
+        </div>
+      </section>
+
+      <!-- 资产列表网格 -->
+      <section id="entries-grid" class="entries-grid"></section>
+
+      <!-- 空状态 -->
+      <section id="empty-state" class="empty-state glass hidden">
+        <div class="empty-ico">🛡️</div>
+        <h3>这里还没有资产</h3>
+        <p class="muted">点击右上角“+ 新增资产”录入密码或 API Key，或切换到“网络配置原件”直接拖入文件。</p>
+      </section>
+
+      <!-- Agent 授权中心视图 -->
+      <section id="agent-view" class="agent-view hidden">
+        <div class="panel-card glass">
+          <div class="row-between mb-12">
+            <div>
+              <h3>已授权给 Agent 的安全条目（Layer 2 DPAPI）</h3>
+              <p class="muted small">Agent 仅可见以下键名与备注，调用时自动注入子进程环境变量或用完即焚临时文件，绝不回显明文。</p>
+            </div>
+            <span class="badge badge-green">主库锁定后依然可用</span>
+          </div>
+          <div id="agent-grants-list" class="grants-table"></div>
+        </div>
+
+        <div class="panel-card glass">
+          <div class="row-between mb-12">
+            <div>
+              <h3>跨 Agent 万能一键接入中心</h3>
+              <p class="muted small">复制提示词发给任意新 Agent（Antigravity / Codex / Claude Code / Cursor），即可自动完成配置。</p>
+            </div>
+            <button id="btn-refresh-adapters" class="btn btn-ghost btn-sm">重新生成配置</button>
+          </div>
+
+          <div class="tabs">
+            <button class="tab-btn active" data-tab="prompt">万能接入提示词</button>
+            <button class="tab-btn" data-tab="json">Antigravity / Cursor (JSON)</button>
+            <button class="tab-btn" data-tab="toml">Codex (TOML)</button>
+            <button class="tab-btn" data-tab="rule">安全规则模板</button>
+          </div>
+
+          <div class="code-box-wrap">
+            <button id="btn-copy-adapter" class="btn btn-primary btn-xs copy-float">一键复制</button>
+            <pre id="adapter-code" class="code-box mono"></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 新建/编辑资产弹窗 -->
+  <div id="entry-modal" class="modal-backdrop hidden">
+    <div class="modal glass">
+      <div class="modal-header">
+        <h3 id="modal-title">新增资产</h3>
+        <button class="icon-btn" id="btn-close-modal">✕</button>
+      </div>
+      <form id="entry-form" class="modal-body" autocomplete="off">
+        <input type="hidden" id="f-uuid" />
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="f-kind">资产分类</label>
+            <select id="f-kind">
+              <option value="password">🔑 密码库</option>
+              <option value="api_key">⚡ API Key 库</option>
+              <option value="network_config">🌐 网络配置原件</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="f-title">名称 / 标题 *</label>
+            <input id="f-title" type="text" placeholder="如：OpenAI 主账号 / Clash 机场原件" required />
+          </div>
+        </div>
+
+        <div class="grid-2" id="row-user-url">
+          <div class="field" id="wrap-username">
+            <label for="f-username">账号 / 用户名</label>
+            <input id="f-username" type="text" placeholder="邮箱或登录名" />
+          </div>
+          <div class="field" id="wrap-url">
+            <label for="f-url">网址 / Base URL</label>
+            <input id="f-url" type="text" placeholder="https://..." />
+          </div>
+        </div>
+
+        <div class="field" id="wrap-secret">
+          <label for="f-secret" id="label-secret">密码 / API Key 密钥</label>
+          <div class="input-with-btn">
+            <input id="f-secret" type="password" placeholder="敏感内容将被标准 .kdbx 强加密" />
+            <button type="button" class="icon-btn" id="btn-toggle-f-secret" title="显示/隐藏">👁</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-gen-pwd" title="生成强密码">生成</button>
+          </div>
+        </div>
+
+        <div class="grid-2" id="row-agent-meta">
+          <div class="field">
+            <label for="f-grant-id">Agent 引用 ID（英文短名）</label>
+            <input id="f-grant-id" type="text" class="mono" placeholder="留空自动生成，如 openai_main" />
+          </div>
+          <div class="field">
+            <label for="f-env-name">注入环境变量名</label>
+            <input id="f-env-name" type="text" class="mono" placeholder="如 OPENAI_API_KEY 或 VAULT_FILE_CLASH" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="f-notes-public">公开用途说明（勾选授权时 Agent 可见，勿填敏感词）</label>
+          <input id="f-notes-public" type="text" placeholder="如：用于日常开发调用 GPT API / FlClash 主订阅配置" />
+        </div>
+
+        <div class="field">
+          <label for="f-notes">私密备注（仅存主库，Agent 永远不可见）</label>
+          <textarea id="f-notes" rows="2" placeholder="恢复码、绑定手机、续费日期等私密备注…"></textarea>
+        </div>
+
+        <!-- 附件区 -->
+        <div class="field" id="wrap-attachments">
+          <div class="row-between">
+            <label>加密附件 / 网络配置文件原件</label>
+            <label class="btn btn-ghost btn-xs">
+              + 上传文件
+              <input id="f-file-input" type="file" multiple hidden />
+            </label>
+          </div>
+          <div id="f-pending-files" class="chips-wrap"></div>
+          <div id="f-attachments-list" class="att-list"></div>
+        </div>
+
+        <div class="switch-card">
+          <div>
+            <strong>允许 Agent 安全调用</strong>
+            <p class="muted tiny">开启后仅同步该条目至 Windows DPAPI 授权层（注入环境变量或用完即焚临时文件，绝不吐明文）</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="f-agent-allowed" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="btn-delete-entry" class="btn btn-danger-ghost hidden">删除条目</button>
+          <div class="row-gap">
+            <button type="button" id="btn-view-history" class="btn btn-ghost hidden">历史版本</button>
+            <button type="button" id="btn-cancel-modal" class="btn btn-ghost">取消</button>
+            <button type="submit" id="btn-save-entry" class="btn btn-primary">保存至加密库</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 文本原件在线预览与微调弹窗 -->
+  <div id="editor-modal" class="modal-backdrop hidden">
+    <div class="modal modal-lg glass">
+      <div class="modal-header">
+        <div>
+          <h3 id="editor-filename" class="mono">config.yaml</h3>
+          <p class="muted tiny">保存后自动写入 .kdbx 历史版本，若已授权 Agent 则自动刷新 DPAPI 加密层</p>
+        </div>
+        <button class="icon-btn" id="btn-close-editor">✕</button>
+      </div>
+      <div class="modal-body">
+        <textarea id="editor-textarea" class="code-editor mono" spellcheck="false"></textarea>
+        <div class="modal-footer">
+          <span id="editor-meta" class="muted tiny mono"></span>
+          <div class="row-gap">
+            <button type="button" id="btn-cancel-editor" class="btn btn-ghost">关闭</button>
+            <button type="button" id="btn-save-editor" class="btn btn-primary">保存修改并留档历史</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 切换保险箱保存文件夹弹窗（程序层与保存层解耦） -->
+  <div id="dir-modal" class="modal-backdrop hidden">
+    <div class="modal glass">
+      <div class="modal-header">
+        <div>
+          <h3>选择 / 切换保险箱保存文件夹</h3>
+          <p class="muted tiny">仅保存标准 vault.kdbx 单文件，绝不写入本机运行态缓存；换电脑可直接选已有目录无缝恢复</p>
+        </div>
+        <button class="icon-btn" id="btn-close-dir">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="dir-path-input">保存文件夹路径</label>
+          <div class="input-with-btn">
+            <input id="dir-path-input" type="text" class="mono" placeholder="例如：E:\MyVault 或 U盘/网盘同步目录" />
+            <button type="button" id="btn-pick-folder" class="btn btn-ghost btn-sm">浏览…</button>
+          </div>
+        </div>
+
+        <div id="dir-inspect-box" class="dir-inspect-box hidden"></div>
+
+        <label id="dir-copy-wrap" class="checkbox-row hidden">
+          <input type="checkbox" id="dir-copy-current" />
+          <span>将当前加密主库 <code class="mono">vault.kdbx</code> 一并安全复制到新文件夹（保留原文件不删除）</span>
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" id="btn-inspect-dir" class="btn btn-ghost btn-sm">检测目录状态</button>
+          <div class="row-gap">
+            <button type="button" id="btn-cancel-dir" class="btn btn-ghost">取消</button>
+            <button type="button" id="btn-confirm-switch-dir" class="btn btn-primary">确认切换</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 历史版本弹窗 -->
+  <div id="history-modal" class="modal-backdrop hidden">
+    <div class="modal glass">
+      <div class="modal-header">
+        <h3>条目修改历史（.kdbx 标准历史记录）</h3>
+        <button class="icon-btn" id="btn-close-history">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="history-list" class="history-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
